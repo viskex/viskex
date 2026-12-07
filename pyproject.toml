@@ -49,7 +49,7 @@ backend-dolfinx = [
     "fenics-dolfinx >= 0.11.0"
 ]
 backend-firedrake = [
-    "firedrake >= 2026.4.0"
+    "firedrake >= 2026.10.0"
 ]
 docs = [
     "sphinx"
