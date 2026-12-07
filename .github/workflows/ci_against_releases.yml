@@ -106,6 +106,29 @@ jobs:
       expected_index_version: 0.2.3
       combine_coverage: false
 
+  test_0_2_4_installing_from_github:
+    uses: viskex/viskex/.github/workflows/ci.yml@v0.2.4
+    with:
+      ref: v0.2.4
+      combine_coverage: false
+
+  test_0_2_4_installing_from_pypi_versioned:
+    uses: viskex/viskex/.github/workflows/ci.yml@v0.2.4
+    with:
+      ref: v0.2.4
+      index: PyPI
+      index_version: 0.2.4
+      expected_index_version: 0.2.4
+      combine_coverage: false
+
+  test_0_2_4_installing_from_pypi_unversioned:
+    uses: viskex/viskex/.github/workflows/ci.yml@v0.2.4
+    with:
+      ref: v0.2.4
+      index: PyPI
+      expected_index_version: 0.2.4
+      combine_coverage: false
+
   warn:
     runs-on: ubuntu-latest
     if: github.repository == 'viskex/viskex' && github.ref == 'refs/heads/main' && github.event_name == 'schedule'
