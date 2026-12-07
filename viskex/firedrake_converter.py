@@ -109,29 +109,39 @@ class FiredrakeConverter(PyvistaConverter[  # type: ignore[no-any-unimported]
         assert dim <= tdim
 
         # Determine connectivity from entites of dimension dim to vertices
+        vertices = mesh.coordinates.dat.data_ro_with_halos
         if dim == tdim:
             # The connectivity from cells to vertices is tabulated by firedrake
             connectivity = mesh.coordinates.function_space().cell_node_list.copy()
         elif dim == 0 and tdim >= 2:
             # The connectivity from vertices to vertices is the identity, except for the 1D case
             # in which vertices are facets, and which will be handled in the next elif.
-            vertices = mesh.coordinates.dat.data_ro_with_halos
             connectivity = np.arange(vertices.shape[0]).reshape(-1, 1)
         elif dim == tdim - 1:
             # Determine connectivity from facets to vertices: part of this code is inspired by
-            # the triplot function in firedrake/plot.py
+            # the triplot function in firedrake/pyplot/mpl.py
             topology = mesh.coordinates.function_space().finat_element.cell.get_topology()
-            exterior_facet_local_ids = mesh.exterior_facets.local_facet_dat.data_ro_with_halos
-            interior_facet_local_ids = mesh.interior_facets.local_facet_dat.data_ro_with_halos[:, :1].reshape(-1)
-            facet_local_ids = np.concatenate((exterior_facet_local_ids, interior_facet_local_ids), dtype=np.int32)
-            exterior_facet_node_map = mesh.coordinates.exterior_facet_node_map().values_with_halo
-            interior_facet_node_map = mesh.coordinates.interior_facet_node_map()
-            interior_facet_node_map = interior_facet_node_map.values_with_halo[:, :interior_facet_node_map.arity // 2]
-            facet_node_map = np.concatenate((exterior_facet_node_map, interior_facet_node_map), dtype=np.int32)
-            mask = np.zeros(facet_node_map.shape, dtype=bool)
-            for mask_row, facet_local_id in enumerate(facet_local_ids):
-                mask[mask_row, topology[tdim - 1][facet_local_id]] = True
-            connectivity = facet_node_map[mask].reshape(-1, len(topology[tdim - 1][0]))
+            facet_selector = np.asarray(
+                [sorted(topology[tdim - 1][i]) for i in range(len(topology[tdim - 1]))], dtype=np.int32)
+            if hasattr(mesh, "_plex_to_entity_numbering_sec"):  # firedrake with pyop3
+                # Use cell closures, including halo cells, rather than facet iteration maps.
+                cells = mesh.coordinates.function_space().cell_node_list
+                facet_points = mesh.cell_closure[:, -len(facet_selector) - 1:-1]
+                assert cells.shape[0] == facet_points.shape[0]
+                _, facet_indices = np.unique(facet_points, return_index=True)
+                facet_cells, facet_local_ids = np.divmod(facet_indices, len(facet_selector))
+                connectivity = cells[facet_cells[:, np.newaxis], facet_selector[facet_local_ids]]
+                assert np.all((connectivity >= 0) & (connectivity < vertices.shape[0]))
+            else:  # firedrake with pyop2
+                exterior_facet_local_ids = mesh.exterior_facets.local_facet_dat.data_ro_with_halos
+                interior_facet_local_ids = mesh.interior_facets.local_facet_dat.data_ro_with_halos[:, :1].reshape(-1)
+                exterior_facet_node_map = mesh.coordinates.exterior_facet_node_map().values_with_halo
+                interior_facet_node_map = mesh.coordinates.interior_facet_node_map()
+                interior_facet_node_map = interior_facet_node_map.values_with_halo[
+                    :, :interior_facet_node_map.arity // 2]
+                facet_local_ids = np.concatenate((exterior_facet_local_ids, interior_facet_local_ids), dtype=np.int32)
+                facet_node_map = np.concatenate((exterior_facet_node_map, interior_facet_node_map), dtype=np.int32)
+                connectivity = np.take_along_axis(facet_node_map, facet_selector[facet_local_ids], axis=1)
         else:
             raise NotImplementedError(f"The case dim={dim} and tdim={tdim} has not been implemented yet")
 
@@ -148,11 +158,10 @@ class FiredrakeConverter(PyvistaConverter[  # type: ignore[no-any-unimported]
         # Convert the firedrake mesh to a pyvista unstructured grid
         connectivity = np.insert(connectivity, 0, values=connectivity.shape[1], axis=1)
         pyvista_types = np.full(connectivity.shape[0], cls._ufl_cellname_to_vtk_celltype[dim_cellname, mesh_is_linear])
-        vertices = mesh.coordinates.dat.data_ro_with_halos
         (vertices, _) = extract_part(vertices, "vertices", "real")
         if tdim < 2:
-            assert len(vertices.shape) == 1
-            vertices = np.insert(vertices[:, np.newaxis], 1, values=0.0, axis=1)
+            assert vertices.ndim == 1 or (vertices.ndim == 2 and vertices.shape[1] == 1)
+            vertices = np.insert(vertices.reshape(-1, 1), 1, values=0.0, axis=1)
         if tdim < 3:
             vertices = np.insert(vertices, 2, values=0.0, axis=1)
         return pyvista.UnstructuredGrid(connectivity.reshape(-1), pyvista_types, vertices)
@@ -185,40 +194,67 @@ class FiredrakeConverter(PyvistaConverter[  # type: ignore[no-any-unimported]
         pyvista_grid = cls.convert_mesh(mesh, dim)
 
         # Extract markers, assigning NaN to missing entities
-        if dim == tdim:
-            cells = mesh.coordinates.function_space().cell_node_list
-            assert cells.shape[0] == pyvista_grid.n_cells
-            cell_markers = np.full(pyvista_grid.n_cells, np.nan)
-            unique_cell_markers = mesh.topology_dm.getLabelIdIS(
-                firedrake.cython.dmcommon.CELL_SETS_LABEL).indices.tolist()
-            if len(unique_cell_markers) > 0:
-                assert np.invert(np.isnan(unique_cell_markers)).all(), (
-                    "NaN is used as a placeholder for unmarked cells")
-                for cm in unique_cell_markers:
-                    cell_markers[mesh.cell_subset(cm).indices] = cm
-        elif dim == tdim - 1:
-            facet_sizes = {
-                facet_set_name: facet_set.measure_set(facet_set_name, "everywhere").total_size
-                for (facet_set, facet_set_name) in zip(
-                    (mesh.exterior_facets, mesh.interior_facets), ("exterior_facet", "interior_facet")
-                )
-            }
-            assert sum(facet_sizes.values()) == pyvista_grid.n_cells
-            facet_markers = np.full(pyvista_grid.n_cells, np.nan)
-            unique_facet_markers = mesh.topology_dm.getLabelIdIS(
-                firedrake.cython.dmcommon.FACE_SETS_LABEL).indices.tolist()
-            if len(unique_facet_markers) > 0:
-                assert np.invert(np.isnan(unique_facet_markers)).all(), (
-                    "NaN is used as a placeholder for unmarked facets")
-                for (facet_set, facet_set_name, offset) in zip(
-                    (mesh.exterior_facets, mesh.interior_facets), ("exterior_facet", "interior_facet"),
-                    (0, facet_sizes["exterior_facet"])
-                ):
-                    for fm in unique_facet_markers:
-                        facet_indices_fm = offset + facet_set.measure_set(facet_set_name, fm).indices
-                        facet_markers[facet_indices_fm] = fm
-        else:
-            raise NotImplementedError(f"The case dim={dim} and tdim={tdim} has not been implemented yet")
+        if hasattr(mesh, "_plex_to_entity_numbering_sec"):  # firedrake with pyop3
+            if dim in (tdim, tdim - 1):
+                if dim == tdim:
+                    entity_points = mesh.cell_closure[:, -1]
+                else:
+                    # Match the facet order used in convert_mesh.
+                    topology = mesh.coordinates.function_space().finat_element.cell.get_topology()
+                    entity_points = np.unique(mesh.cell_closure[:, -len(topology[dim]) - 1:-1])
+                assert entity_points.size == pyvista_grid.n_cells
+                label = (firedrake.cython.dmcommon.CELL_SETS_LABEL if dim == tdim
+                         else firedrake.cython.dmcommon.FACE_SETS_LABEL)
+                markers = np.full(pyvista_grid.n_cells, np.nan)
+                unique_markers_is = mesh.topology_dm.getLabelIdIS(label)
+                unique_markers = unique_markers_is.indices.tolist() if unique_markers_is is not None else []
+                assert np.invert(np.isnan(unique_markers)).all(), (
+                    "NaN is used as a placeholder for unmarked entities")
+                for marker in unique_markers:
+                    marker_is = mesh.topology_dm.getStratumIS(label, marker)
+                    if marker_is is not None:
+                        markers[np.isin(entity_points, marker_is.indices)] = marker
+                if dim == tdim:
+                    cell_markers = markers
+                else:
+                    facet_markers = markers
+            else:
+                raise NotImplementedError(f"The case dim={dim} and tdim={tdim} has not been implemented yet")
+        else:  # firedrake with pyop2
+            if dim == tdim:
+                cells = mesh.coordinates.function_space().cell_node_list
+                assert cells.shape[0] == pyvista_grid.n_cells
+                cell_markers = np.full(pyvista_grid.n_cells, np.nan)
+                unique_cell_markers = mesh.topology_dm.getLabelIdIS(
+                    firedrake.cython.dmcommon.CELL_SETS_LABEL).indices.tolist()
+                if len(unique_cell_markers) > 0:
+                    assert np.invert(np.isnan(unique_cell_markers)).all(), (
+                        "NaN is used as a placeholder for unmarked cells")
+                    for cm in unique_cell_markers:
+                        cell_markers[mesh.cell_subset(cm).indices] = cm
+            elif dim == tdim - 1:
+                facet_sizes = {
+                    facet_set_name: facet_set.measure_set(facet_set_name, "everywhere").total_size
+                    for (facet_set, facet_set_name) in zip(
+                        (mesh.exterior_facets, mesh.interior_facets), ("exterior_facet", "interior_facet")
+                    )
+                }
+                assert sum(facet_sizes.values()) == pyvista_grid.n_cells
+                facet_markers = np.full(pyvista_grid.n_cells, np.nan)
+                unique_facet_markers = mesh.topology_dm.getLabelIdIS(
+                    firedrake.cython.dmcommon.FACE_SETS_LABEL).indices.tolist()
+                if len(unique_facet_markers) > 0:
+                    assert np.invert(np.isnan(unique_facet_markers)).all(), (
+                        "NaN is used as a placeholder for unmarked facets")
+                    for (facet_set, facet_set_name, offset) in zip(
+                        (mesh.exterior_facets, mesh.interior_facets), ("exterior_facet", "interior_facet"),
+                        (0, facet_sizes["exterior_facet"])
+                    ):
+                        for fm in unique_facet_markers:
+                            facet_indices_fm = offset + facet_set.measure_set(facet_set_name, fm).indices
+                            facet_markers[facet_indices_fm] = fm
+            else:
+                raise NotImplementedError(f"The case dim={dim} and tdim={tdim} has not been implemented yet")
 
         # Attach mesh tags to a cell field of the pyvista unstructured grid
         if dim == tdim:
