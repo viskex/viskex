@@ -111,7 +111,7 @@ class FiredrakeConverter(PyvistaConverter[  # type: ignore[no-any-unimported]
         # Determine connectivity from entites of dimension dim to vertices
         if dim == tdim:
             # The connectivity from cells to vertices is tabulated by firedrake
-            connectivity = mesh.coordinates.cell_node_map().values_with_halo.copy()
+            connectivity = mesh.coordinates.function_space().cell_node_list.copy()
         elif dim == 0 and tdim >= 2:
             # The connectivity from vertices to vertices is the identity, except for the 1D case
             # in which vertices are facets, and which will be handled in the next elif.
@@ -186,7 +186,7 @@ class FiredrakeConverter(PyvistaConverter[  # type: ignore[no-any-unimported]
 
         # Extract markers, assigning NaN to missing entities
         if dim == tdim:
-            cells = mesh.coordinates.cell_node_map().values_with_halo
+            cells = mesh.coordinates.function_space().cell_node_list
             assert cells.shape[0] == pyvista_grid.n_cells
             cell_markers = np.full(pyvista_grid.n_cells, np.nan)
             unique_cell_markers = mesh.topology_dm.getLabelIdIS(
